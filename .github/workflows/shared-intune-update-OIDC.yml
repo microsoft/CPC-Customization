@@ -1,0 +1,443 @@
+name: Shared Intune Win32 App Create or Update OIDC
+
+on:
+  workflow_call:
+    inputs:
+      app_folder:
+        description: 'App folder name (e.g., PreinstallApp)'
+        required: true
+        type: string
+
+      display_name:
+        description: 'App display name in Intune (used to find existing app when INTUNE_APP_ID is not set)'
+        required: true
+        type: string
+
+      setup_file:
+        description: 'Setup file name'
+        required: false
+        type: string
+        default: 'install.ps1'
+
+      description:
+        description: 'App description shown in Intune'
+        required: false
+        type: string
+        default: ''
+
+      publisher:
+        description: 'App publisher shown in Intune'
+        required: false
+        type: string
+        default: 'IT'
+
+      install_command_line:
+        description: 'Full install command line (defaults to powershell.exe -ExecutionPolicy Bypass -File <setup_file>)'
+        required: false
+        type: string
+        default: ''
+
+      uninstall_command_line:
+        description: 'Full uninstall command line (defaults to powershell.exe -ExecutionPolicy Bypass -File uninstall.ps1)'
+        required: false
+        type: string
+        default: ''
+
+      detection_script_file:
+        description: 'Detection script filename inside app_folder (defaults to detect.ps1)'
+        required: false
+        type: string
+        default: 'detect.ps1'
+
+      install_experience:
+        description: 'Install experience: system or user'
+        required: false
+        type: string
+        default: 'system'
+
+      logo_file:
+        description: 'Logo image filename inside app_folder (e.g. logo.png). Skipped if empty or file not found.'
+        required: false
+        type: string
+        default: ''
+
+      assignment_target:
+        description: 'Assignment target: AllDevices, AllUsers, Group, or empty to skip'
+        required: false
+        type: string
+        default: ''
+
+      assignment_intent:
+        description: 'Assignment intent: required, available, or uninstall'
+        required: false
+        type: string
+        default: 'required'
+
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+
+      AZURE_TENANT_ID:
+        required: true
+
+      INTUNE_APP_ID:
+        required: false
+
+      ASSIGNMENT_GROUP_ID:
+        required: false
+
+jobs:
+  create-or-update-intune:
+    runs-on: self-hosted
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GitHub OIDC -> Entra app login.
+      # This replaces AZURE_CLIENT_SECRET.
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Validate UTF-8 BOM encoding
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = Join-Path $PWD "${{ inputs.app_folder }}"
+
+          if (-not (Test-Path $source)) {
+            throw "App folder not found: $source"
+          }
+
+          $psFiles = Get-ChildItem -Path $source -Filter "*.ps1" -Recurse
+          $nonBomFiles = @()
+
+          foreach ($f in $psFiles) {
+            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+            $hasBom = ($bytes.Length -ge 3) -and ($bytes[0] -eq 0xEF) -and ($bytes[1] -eq 0xBB) -and ($bytes[2] -eq 0xBF)
+
+            if (-not $hasBom) {
+              $nonBomFiles += $f.FullName
+            }
+          }
+
+          if ($nonBomFiles.Count -gt 0) {
+            throw "The following .ps1 files are NOT UTF-8 with BOM:`n$($nonBomFiles -join "`n")`nPlease re-save them as UTF-8 with BOM."
+          }
+
+          Write-Host "All .ps1 files are UTF-8 with BOM — OK"
+
+      - name: Clone IntuneWin32App module
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $moduleRoot = Join-Path $PWD "modules"
+          $modulePath = Join-Path $moduleRoot "IntuneWin32App"
+
+          if (Test-Path $modulePath) {
+            Remove-Item -Path $modulePath -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $moduleRoot -Force | Out-Null
+
+          git clone --depth 1 https://github.com/MSEndpointMgr/IntuneWin32App.git $modulePath
+
+          $env:PSModulePath = "$moduleRoot;$env:PSModulePath"
+
+          Import-Module IntuneWin32App -Force
+          Get-Module IntuneWin32App
+
+      - name: Package + Create or Update Intune App
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          function Add-GitHubMask {
+            param(
+              [Parameter(Mandatory = $false)]
+              [string]$Value
+            )
+
+            if (-not [string]::IsNullOrWhiteSpace($Value)) {
+              Write-Host "::add-mask::$Value"
+            }
+          }
+
+          function Get-GraphTokenFromAzureLogin {
+            param(
+              [Parameter(Mandatory = $true)]
+              [string]$TenantId
+            )
+
+            Write-Host "Getting Microsoft Graph token from Azure CLI session created by azure/login..."
+
+            $tokenJson = az account get-access-token `
+              --resource "https://graph.microsoft.com" `
+              --tenant $TenantId `
+              --output json
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "az account get-access-token failed."
+            }
+
+            $tokenResponse = $tokenJson | ConvertFrom-Json
+
+            if ([string]::IsNullOrWhiteSpace($tokenResponse.accessToken)) {
+              throw "Azure CLI did not return accessToken for Microsoft Graph."
+            }
+
+            Add-GitHubMask -Value $tokenResponse.accessToken
+
+            return $tokenResponse
+          }
+
+          function Convert-AzCliTokenToIntuneWin32AppAuth {
+            param(
+              [Parameter(Mandatory = $true)]
+              $AzCliTokenResponse,
+
+              [Parameter(Mandatory = $true)]
+              [string]$TenantId,
+
+              [Parameter(Mandatory = $true)]
+              [string]$ClientId
+            )
+
+            $expiresOn = $null
+
+            if ($AzCliTokenResponse.PSObject.Properties["expires_on"] -and $AzCliTokenResponse.expires_on) {
+              $expiresOn = [DateTimeOffset]::FromUnixTimeSeconds([long]$AzCliTokenResponse.expires_on).UtcDateTime
+            }
+            elseif ($AzCliTokenResponse.PSObject.Properties["expiresOn"] -and $AzCliTokenResponse.expiresOn) {
+              $expiresOn = ([DateTime]::Parse($AzCliTokenResponse.expiresOn, [System.Globalization.CultureInfo]::InvariantCulture)).ToUniversalTime()
+            }
+            else {
+              $expiresOn = (Get-Date).AddMinutes(55).ToUniversalTime()
+            }
+
+            $graphAuthResult = [PSCustomObject]@{
+              token_type   = "Bearer"
+              access_token = $AzCliTokenResponse.accessToken
+              expires_in   = [int]([DateTimeOffset]$expiresOn).Subtract([DateTimeOffset]::UtcNow).TotalSeconds
+              ExpiresOn    = $expiresOn
+              Scopes       = @("https://graph.microsoft.com/.default")
+              AccessToken  = $AzCliTokenResponse.accessToken
+              client_id    = $ClientId
+            }
+
+            $Global:AccessToken = $graphAuthResult
+            $Global:AccessTokenTenantID = $TenantId
+            $Global:AuthenticationHeader = @{
+              "Content-Type"  = "application/json"
+              "Authorization" = "Bearer $($AzCliTokenResponse.accessToken)"
+              "ExpiresOn"     = $expiresOn
+            }
+
+            try {
+              $jwtParts = $AzCliTokenResponse.accessToken.Split(".")
+              $payload = $jwtParts[1].Replace("-", "+").Replace("_", "/")
+
+              while ($payload.Length % 4 -ne 0) {
+                $payload += "="
+              }
+
+              $claimsJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payload))
+              $claims = $claimsJson | ConvertFrom-Json
+
+              Write-Host "Graph app token acquired. tid=$($claims.tid), appid=$($claims.appid), idtyp=$($claims.idtyp)"
+
+              if ($claims.idtyp -ne "app") {
+                Write-Warning "The Graph token idtyp claim is not 'app'. Validate app-only OIDC configuration."
+              }
+            }
+            catch {
+              Write-Warning "Unable to decode Graph token claims for validation. Continuing."
+            }
+          }
+
+          Import-Module IntuneWin32App -Force
+
+          $tenantId = "${{ secrets.AZURE_TENANT_ID }}"
+          $clientId = "${{ secrets.AZURE_CLIENT_ID }}"
+
+          $graphToken = Get-GraphTokenFromAzureLogin -TenantId $tenantId
+
+          Convert-AzCliTokenToIntuneWin32AppAuth `
+            -AzCliTokenResponse $graphToken `
+            -TenantId $tenantId `
+            -ClientId $clientId
+
+          Write-Host "Intune Graph app-only token acquired successfully using azure/login OIDC"
+
+          $folder = "${{ inputs.app_folder }}"
+          $displayName = "${{ inputs.display_name }}"
+          $appId = "${{ secrets.INTUNE_APP_ID }}"
+
+          Write-Host "Processing $folder..."
+
+          $source = Join-Path $PWD $folder
+          $output = Join-Path $PWD "output" $folder
+
+          if (!(Test-Path $output)) {
+            New-Item -ItemType Directory -Path $output | Out-Null
+          }
+
+          New-IntuneWin32AppPackage `
+            -SourceFolder $source `
+            -SetupFile "${{ inputs.setup_file }}" `
+            -OutputFolder $output
+
+          $file = Get-ChildItem "$output\*.intunewin" | Select-Object -First 1
+
+          if (-not $file) {
+            throw "No .intunewin file found for $folder"
+          }
+
+          # Resolve the target app: prefer explicit ID, fall back to name lookup.
+          if (-not [string]::IsNullOrEmpty($appId)) {
+            Write-Host "INTUNE_APP_ID provided — verifying app exists..."
+            $existingApp = Get-IntuneWin32App -Id $appId -ErrorAction SilentlyContinue
+          }
+          else {
+            Write-Host "INTUNE_APP_ID not provided — searching by display name '$displayName'..."
+            $existingApp = Get-IntuneWin32App | Where-Object { $_.displayName -eq $displayName } | Select-Object -First 1
+
+            if ($existingApp) {
+              $appId = $existingApp.id
+              Write-Host "Found existing app with id: $appId"
+            }
+          }
+
+          if ($existingApp) {
+            Write-Host "App '$displayName' exists — updating package file..."
+
+            Update-IntuneWin32AppPackageFile `
+              -Id $appId `
+              -FilePath $file.FullName `
+              -Verbose
+          }
+          else {
+            Write-Host "App '$displayName' not found — creating new Intune Win32 app..."
+
+            $detectionScriptPath = Join-Path $source "${{ inputs.detection_script_file }}"
+            if (-not (Test-Path $detectionScriptPath)) {
+              throw "Detection script not found at '$detectionScriptPath'. Provide a '${{ inputs.detection_script_file }}' in '$folder' or set the detection_script_file input."
+            }
+
+            $detectionRule = New-IntuneWin32AppDetectionRuleScript `
+              -ScriptFile $detectionScriptPath `
+              -EnforceSignatureCheck $false `
+              -RunAs32Bit $false
+
+            $setupFile = "${{ inputs.setup_file }}"
+            $installCmd = "${{ inputs.install_command_line }}"
+            $uninstallCmd = "${{ inputs.uninstall_command_line }}"
+
+            if ([string]::IsNullOrEmpty($installCmd)) {
+              $installCmd = "powershell.exe -ExecutionPolicy Bypass -File $setupFile"
+            }
+
+            if ([string]::IsNullOrEmpty($uninstallCmd)) {
+              $uninstallCmd = "powershell.exe -ExecutionPolicy Bypass -File uninstall.ps1"
+            }
+
+            $description = "${{ inputs.description }}"
+            if ([string]::IsNullOrEmpty($description)) {
+              $description = $displayName
+            }
+
+            $returnCode = New-IntuneWin32AppReturnCode -ReturnCode 0 -Type "success"
+
+            $iconBase64 = $null
+            $logoFile = "${{ inputs.logo_file }}"
+
+            if (-not [string]::IsNullOrEmpty($logoFile)) {
+              $logoPath = Join-Path $source $logoFile
+
+              if (Test-Path $logoPath) {
+                $iconBase64 = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($logoPath))
+                Write-Host "Logo loaded from $logoPath"
+              }
+              else {
+                Write-Warning "Logo file '$logoPath' not found — skipping logo"
+              }
+            }
+
+            $addParams = @{
+              FilePath             = $file.FullName
+              DisplayName          = $displayName
+              Description          = $description
+              Publisher            = "${{ inputs.publisher }}"
+              InstallExperience    = "${{ inputs.install_experience }}"
+              RestartBehavior      = "suppress"
+              DetectionRule        = $detectionRule
+              ReturnCode           = $returnCode
+              InstallCommandLine   = $installCmd
+              UninstallCommandLine = $uninstallCmd
+              Verbose              = $true
+            }
+
+            if ($iconBase64) {
+              $addParams["Icon"] = $iconBase64
+            }
+
+            $createdApp = Add-IntuneWin32App @addParams
+            $appId = $createdApp.id
+
+            $assignmentTarget = "${{ inputs.assignment_target }}"
+
+            if (-not [string]::IsNullOrEmpty($assignmentTarget) -and -not [string]::IsNullOrEmpty($appId)) {
+              $assignParams = @{
+                ID      = $appId
+                Intent  = "${{ inputs.assignment_intent }}"
+                Verbose = $true
+              }
+
+              switch ($assignmentTarget) {
+                "AllDevices" {
+                  Write-Host "Assigning to All Devices with intent '${{ inputs.assignment_intent }}'..."
+                  Add-IntuneWin32AppAssignmentAllDevices @assignParams
+                }
+
+                "AllUsers" {
+                  Write-Host "Assigning to All Users with intent '${{ inputs.assignment_intent }}'..."
+                  Add-IntuneWin32AppAssignmentAllUsers @assignParams
+                }
+
+                "Group" {
+                  $groupId = "${{ secrets.ASSIGNMENT_GROUP_ID }}"
+
+                  if ([string]::IsNullOrEmpty($groupId)) {
+                    throw "assignment_target is 'Group' but ASSIGNMENT_GROUP_ID is not set"
+                  }
+
+                  Write-Host "Assigning to group '$groupId' with intent '${{ inputs.assignment_intent }}'..."
+
+                  Add-IntuneWin32AppAssignmentGroup `
+                    -Include `
+                    -ID $appId `
+                    -GroupID $groupId `
+                    -Intent "${{ inputs.assignment_intent }}" `
+                    -Notification "showAll" `
+                    -Verbose
+                }
+
+                default {
+                  Write-Warning "Unknown assignment_target '$assignmentTarget' — skipping assignment"
+                }
+              }
+            }
+          }
+
+          Write-Host "Done: $folder"
