@@ -1,4 +1,4 @@
-﻿# ==========================
+﻿﻿# ==========================
 # Config
 # ==========================
 $ErrorActionPreference = "Stop"
@@ -105,7 +105,7 @@ try {
     } else {
         Log ".NET already installed — skipping"
     }
-
+    
     if (-not (Test-CommandExists "git")) {
         Log "Installing Git..."
 
@@ -141,3 +141,6 @@ try {
     Log "===== INSTALL FINISHED ====="
     Stop-Transcript
 }
+
+
+$dotnetInstalled = [bool](Get-Command dotnet -ErrorAction SilentlyContinue)
