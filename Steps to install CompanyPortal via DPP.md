@@ -1,6 +1,7 @@
 Official documents:
-[Step by step tutorial for Windows Autopilot device preparation in automatic mode for Windows 365 in Intune](https://learn.microsoft.com/en-us/autopilot/device-preparation/tutorial/automatic/automatic-workflow)
-[Use automated Autopilot device preparation with Windows 365](https://learn.microsoft.com/en-us/windows-365/enterprise/autopilot-device-preparation)
+- [Step by step tutorial for Windows Autopilot device preparation in automatic mode for Windows 365 in Intune](https://learn.microsoft.com/en-us/autopilot/device-preparation/tutorial/automatic/automatic-workflow)
+
+- [Use automated Autopilot device preparation with Windows 365](https://learn.microsoft.com/en-us/windows-365/enterprise/autopilot-device-preparation)
 
 ### 1. Create the device group
 - In Entra ID, create a **static (Assigned)** security group, for example `W365-DPP-Devices`.
