@@ -72,6 +72,13 @@ If you are interested in fixing issues and contributing directly to the codebase
 
 This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/). For more information, see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
 
+## Security
+Microsoft takes the security of our software products and services seriously, which includes all source code repositories in our GitHub organizations.
+
+Please do not report security vulnerabilities through public GitHub issues.
+
+For security reporting information, locations, contact information, and policies, please review the latest guidance for Microsoft repositories at (https://docs.opensource.microsoft.com/releasing/securing-content/reporting-security-issues).
+
 ## License
 
 Copyright (c) Microsoft Corporation. All rights reserved.
