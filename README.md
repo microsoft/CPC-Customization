@@ -56,3 +56,13 @@ instead use automatic Windows Autopilot device preparation to install Company
 Portal during Windows 365 Cloud PC provisioning.
 
 Follow the detailed [Company Portal installation guide](Steps%20to%20install%20CompanyPortal%20via%20DPP.md).
+
+## Code of Conduct
+
+This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/). For more information, see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
+
+## License
+
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+Licensed under the [MIT](LICENSE.txt) license.
